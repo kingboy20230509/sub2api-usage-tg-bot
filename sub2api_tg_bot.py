@@ -1345,6 +1345,8 @@ def collect_account_overview(bindings):
     active_accounts = (query_active_accounts() or {}).get("accounts") or []
     overview = []
     for account in active_accounts:
+        if "codex" not in (account.get("name") or "").casefold():
+            continue
         account_id = account.get("id")
         key_names = account_bindings.get(account_id, [])
         try:
@@ -1393,7 +1395,7 @@ def account_estimated_total(consumed_amount, used_percent):
 def append_account_overview(lines, accounts, now=None):
     lines.extend(["", "🌐 上游账号信息"])
     if not accounts:
-        lines.append("• 暂无生效的上游账号。")
+        lines.append("• 暂无名称包含 Codex 的生效上游账号。")
         return
 
     total_consumed = Decimal("0")
