@@ -580,23 +580,25 @@ class MessageAuthorizationTests(unittest.TestCase):
         self.assertEqual(query.call_count, 5)
 
     @mock.patch.object(bot, "query_active_accounts", return_value={"accounts": [
-        {"id": 12, "name": "account-a@example.com"},
-        {"id": 13, "name": "Account B"},
-        {"id": 14, "name": "Unbound account"},
+        {"id": 12, "name": "account-cOdEx-a@example.com"},
+        {"id": 15, "name": "Other"},
+        {"id": 16, "name": None},
+        {"id": 13, "name": "CODEX Account B"},
+        {"id": 14, "name": "Unbound account codex"},
     ]})
     @mock.patch.object(bot, "query_account_estimate", side_effect=[
         {
-            "name": "account-a@example.com",
+            "name": "account-cOdEx-a@example.com",
             "used_7d_percent": "40",
             "consumed_amount": "8.2",
             "snapshot_updated_at": "2026-08-31T03:56:00Z",
             "window_end": "2026-09-07T09:03:10Z",
         },
         RuntimeError("database unavailable"),
-        {"name": "Unbound account", "used_7d_percent": None,
+        {"name": "Unbound account codex", "used_7d_percent": None,
          "consumed_amount": None, "window_end": None},
     ])
-    def test_account_overview_includes_active_unbound_accounts(self, query, active):
+    def test_account_overview_only_includes_codex_names_even_when_unbound(self, query, active):
         bindings = {
             "123": {"key_name": "Key A", "account_id": 12},
             "456": {"key_name": "Key B", "account_id": 13},
@@ -607,17 +609,17 @@ class MessageAuthorizationTests(unittest.TestCase):
         self.assertEqual(overview, [
             {
                 "account_id": 12,
-                "account_name": "account-a@example.com",
+                "account_name": "account-cOdEx-a@example.com",
                 "key_names": ["Key A", "Key C"],
                 "used_7d_percent": "40",
                 "consumed_amount": "8.2",
                 "snapshot_updated_at": "2026-08-31T03:56:00Z",
                 "reset_7d_at": "2026-09-07T09:03:10Z",
             },
-            {"account_id": 13, "account_name": "Account B", "key_names": ["Key B"], "error": True},
+            {"account_id": 13, "account_name": "CODEX Account B", "key_names": ["Key B"], "error": True},
             {
                 "account_id": 14,
-                "account_name": "Unbound account",
+                "account_name": "Unbound account codex",
                 "key_names": [],
                 "used_7d_percent": None,
                 "consumed_amount": None,
