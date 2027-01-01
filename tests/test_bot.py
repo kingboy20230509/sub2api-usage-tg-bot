@@ -230,42 +230,34 @@ class MessageAuthorizationTests(unittest.TestCase):
         self.assertIn("失败：1 个 Key", result)
 
     @mock.patch.object(bot, "tg")
-    def test_sudden_reset_announcement_only_goes_to_successful_key_users(self, tg):
-        bindings = {
-            "123": {"key_name": "Key A", "account_id": 1},
-            "456": {"key_name": "Key B", "account_id": 2},
-            "789": {"key_name": "Key A", "account_id": 1},
-        }
-        delivered = bot.notify_successful_bound_users(bindings, [
-            {"key_name": "Key A", "status": "success"},
-            {"key_name": "Key B", "status": "failed"},
+    def test_reset_report_deduplicates_and_counts_only_successes(self, tg):
+        item = {"key_name": "A", "status": "success",
+                "backup": {"snapshot": {"usage_7d": 480, "rate_limit_7d": 600}}}
+        bot.notify_reset_report({"123"}, "auto", [
+            item, item, dict(item, key_name="B", status="failed"),
+            dict(item, key_name="C", status="warning"),
         ])
-        self.assertEqual(delivered, 2)
-        self.assertEqual([call.args[1]["chat_id"] for call in tg.call_args_list], ["123", "789"])
-        self.assertTrue(all(
-            call.args[1]["text"].startswith("公告：OpenAI重置，随号重置")
-            for call in tg.call_args_list
-        ))
+        tg.assert_called_once()
+        self.assertEqual(tg.call_args.args[1]["chat_id"], "123")
+        text = tg.call_args.args[1]["text"]
+        self.assertEqual(text.count("🔑"), 1)
+        for line in ("重置数量：1 个 Key", "总额度：600", "已使用：480", "剩余额度：120", "使用率：80%"):
+            self.assertIn(line, text)
 
     @mock.patch.object(bot, "tg")
-    def test_manual_reset_announcement_only_goes_to_successful_key_users(self, tg):
-        bindings = {
-            "123": {"key_name": "Key A", "account_id": 1},
-            "456": {"key_name": "Key B", "account_id": 2},
-            "789": {"key_name": "Key A", "account_id": 1},
-            "999": {"key_name": "Key C", "account_id": 3},
-        }
-        delivered = bot.notify_successful_bound_users(bindings, [
-            {"key_name": "Key A", "status": "success"},
-            {"key_name": "Key B", "status": "failed"},
-            {"key_name": "Key C", "status": "warning"},
-        ], manual=True)
-        self.assertEqual(delivered, 2)
-        self.assertEqual([call.args[1]["chat_id"] for call in tg.call_args_list], ["123", "789"])
-        self.assertTrue(all(
-            call.args[1]["text"].startswith("公告：管理员已重置 Key 用量\n\nKey：Key A")
-            for call in tg.call_args_list
-        ))
+    def test_report_pagination_retry_and_unlimited_quota(self, tg):
+        bot.notify_reset_report({"123"}, "natural", [])
+        tg.assert_not_called()
+        tg.side_effect = [RuntimeError("offline")] + [True] * 20
+        bot.notify_reset_report({"123"}, "natural", [
+            {"key_name": str(i), "status": "success", "backup": {"snapshot": {"usage_7d": i}}}
+            for i in range(120)
+        ])
+        pages = [call.args[1]["text"] for call in tg.call_args_list]
+        self.assertEqual(pages[0], pages[1])
+        self.assertGreater(len(pages), 2)
+        self.assertTrue(all(len(page) <= 4096 for page in pages))
+        self.assertIn("使用率：不适用", pages[-1])
 
     def test_batch_reset_keyboard_tracks_selection_and_deduplicates_key_names(self):
         bindings = {
@@ -502,10 +494,12 @@ class MessageAuthorizationTests(unittest.TestCase):
         self.assertIn("每日窗口：", text)
         self.assertIn("每周窗口：", text)
 
-    def test_reset_backup_notice_matches_key_overview_format(self):
-        text = bot.format_reset_backup_snapshots([
+    @mock.patch.object(bot, "tg")
+    def test_reset_backup_notice_matches_key_overview_format(self, tg):
+        bot.notify_reset_report({"123"}, "manual", [
             {
                 "key_name": "Administrator",
+                "status": "success",
                 "backup": {"snapshot": {
                     "last_used_at": "2026-09-03T10:56:43Z",
                     "rate_limit_7d": "600",
@@ -514,6 +508,7 @@ class MessageAuthorizationTests(unittest.TestCase):
             },
             {
                 "key_name": "funstark1",
+                "status": "success",
                 "backup": {"snapshot": {
                     "last_used_at": "2026-09-01T08:56:23Z",
                     "rate_limit_7d": "600",
@@ -521,6 +516,7 @@ class MessageAuthorizationTests(unittest.TestCase):
                 }},
             },
         ])
+        text = tg.call_args.args[1]["text"]
         self.assertIn(
             "🔑 Administrator\n"
             "• 最后使用：2026-09-03 18:56:43\n"
@@ -1266,7 +1262,8 @@ class MessageAuthorizationTests(unittest.TestCase):
             call.args[1] for call in tg.call_args_list
             if call.args[0] == "sendMessage" and call.args[1]["text"].startswith("公告：")
         ]
-        self.assertEqual([message["chat_id"] for message in announcements], ["456"])
+        self.assertEqual(announcements, [])
+        self.assertTrue(backup_notices[0].startswith("通知：手动重置前使用情况"))
         self.assertIn("batch_start:0", {
             button["callback_data"]
             for row in bot.json.loads(edits[-1]["reply_markup"])["inline_keyboard"]
@@ -1536,11 +1533,11 @@ class DataSafetyTests(unittest.TestCase):
 
     def test_natural_weekly_reset_uses_fixed_write_function(self):
         with mock.patch.object(bot, "run_psql_write_json", return_value={}) as run:
-            bot.reset_expired_weekly_window("example-key")
+            bot.reset_expired_weekly_window("example-key", 12, "abcdef12")
         run.assert_called_once_with(
             "SELECT sub2api_tg_bot_api.reset_expired_weekly_window("
-            ":'key_name')::text;",
-            {"key_name": "example-key"},
+            ":'key_name', NULLIF(:'account_id', '')::bigint, :'batch_id')::text;",
+            {"key_name": "example-key", "account_id": "12", "batch_id": "abcdef12"},
         )
 
     def test_backup_batch_list_uses_fixed_read_only_function(self):
@@ -1696,7 +1693,7 @@ class DataSafetyTests(unittest.TestCase):
         self.assertIn("GRANT EXECUTE ON FUNCTION sub2api_tg_bot_api.set_rate_limit_window_starts(bigint, timestamptz)", sql)
         self.assertIn("window_7d_start = CASE WHEN rate_limit_7d > 0 THEN p_reset_at ELSE NULL END", sql)
         self.assertIn(
-            "GRANT EXECUTE ON FUNCTION sub2api_tg_bot_api.reset_expired_weekly_window(text)",
+            "GRANT EXECUTE ON FUNCTION sub2api_tg_bot_api.reset_expired_weekly_window(text, bigint, text)",
             sql,
         )
         self.assertIn("v_key.window_7d_start + interval '7 days' > v_reset_at", sql)
@@ -1707,13 +1704,18 @@ class DataSafetyTests(unittest.TestCase):
             "HAVING count(DISTINCT backup.api_key_id) = (SELECT total FROM requested_count)",
             sql,
         )
+        natural = sql.split("CREATE OR REPLACE FUNCTION sub2api_tg_bot_api.reset_expired_weekly_window(")[1]
+        backup = natural.index("sub2api_tg_bot_api.backup_rate_limits(")
+        self.assertLess(natural.index("'reset', false"), backup)
+        self.assertLess(backup, natural.index("UPDATE public.api_keys"))
+        self.assertIn("p_key_name, p_account_id, 'natural', p_batch_id", natural)
         self.assertIn("HAVING count(DISTINCT backup.reset_source) = 1", sql)
         self.assertIn("ADD COLUMN IF NOT EXISTS batch_id text", sql)
         self.assertIn("GRANT EXECUTE ON FUNCTION sub2api_tg_bot_api.rate_limit_backups(text)", sql)
         self.assertIn("GRANT EXECUTE ON FUNCTION sub2api_tg_bot_api.restore_rate_limit_backup(bigint, text)", sql)
         self.assertIn("SET usage_5h = (v_backup.snapshot->>'usage_5h')::numeric", sql)
         self.assertIn("window_7d_start = (v_backup.snapshot->>'window_7d_start')::timestamptz", sql)
-        self.assertIn("'last_used_at', v_key.last_used_at", sql)
+        self.assertIn("'last_used_at', (SELECT max(created_at) FROM public.usage_logs WHERE api_key_id = v_key.id)", sql)
         self.assertIn("'rate_limit_7d', v_key.rate_limit_7d", sql)
         self.assertIn("FROM public.accounts", sql)
         self.assertIn("extra->>'codex_usage_updated_at'", sql)
@@ -1931,6 +1933,15 @@ class DataSafetyTests(unittest.TestCase):
 
 
 class NaturalKeyResetTests(unittest.TestCase):
+    def test_natural_backup_single_and_batch_rollback(self):
+        backup = {"backup_id": 1, "reset_source": "natural", "key_name": "Key A"}
+        batch = {"batch_id": "abcd1234", "reset_source": "natural", "backups": [backup]}
+        self.assertIn("自然", bot.rollback_backup_keyboard("100", [backup]))
+        self.assertIn("自然", bot.rollback_batch_keyboard([batch]))
+        for text in (bot.format_rollback_backup("Key A", backup), bot.format_all_rollback_confirmation(batch)):
+            self.assertIn("自然重置", text)
+            self.assertIn("再次自然重置", text)
+
     def config(self):
         return {
             "admins": [123],
@@ -1942,40 +1953,40 @@ class NaturalKeyResetTests(unittest.TestCase):
         }
 
     @mock.patch.object(bot, "tg")
-    def test_expired_weekly_window_resets_each_key_once_and_notifies_bound_users(self, tg):
-        def reset(key_name):
+    def test_expired_weekly_window_resets_each_key_once_and_notifies_only_admin(self, tg):
+        def reset(key_name, account_id, batch_id):
             return {
                 "key_id": 41,
                 "key_name": key_name,
                 "reset": key_name == "Key A",
+                "backup": {"snapshot": {"usage_7d": 50}},
             }
 
         with mock.patch.object(bot, "load_config", return_value=self.config()), \
                 mock.patch.object(bot, "reset_expired_weekly_window", side_effect=reset) as run:
             results = bot.check_expired_key_weekly_windows()
 
-        self.assertEqual([call.args[0] for call in run.call_args_list], ["Key A", "Key B"])
+        self.assertEqual([call.args[:2] for call in run.call_args_list], [("Key A", 12), ("Key B", 13)])
+        self.assertEqual(run.call_args_list[0].args[2], run.call_args_list[1].args[2])
         self.assertEqual([result["key_name"] for result in results], ["Key A"])
         messages = [call.args[1] for call in tg.call_args_list]
-        self.assertEqual([message["chat_id"] for message in messages], ["100", "102"])
-        self.assertTrue(all(
-            message["text"].startswith("公告：额度已经自然重置\n\nKey：Key A")
-            for message in messages
-        ))
+        self.assertEqual([message["chat_id"] for message in messages], ["123"])
+        self.assertIn("通知：自然重置前使用情况", messages[0]["text"])
+        self.assertIn("🔑 Key A", messages[0]["text"])
 
     @mock.patch.object(bot, "tg")
     def test_failed_weekly_window_reset_does_not_notify_and_other_keys_continue(self, tg):
-        def reset(key_name):
+        def reset(key_name, account_id, batch_id):
             if key_name == "Key A":
                 raise RuntimeError("database unavailable")
-            return {"key_id": 42, "key_name": key_name, "reset": True}
+            return {"key_id": 42, "key_name": key_name, "reset": True, "backup": {"snapshot": {}}}
 
         with mock.patch.object(bot, "load_config", return_value=self.config()), \
                 mock.patch.object(bot, "reset_expired_weekly_window", side_effect=reset):
             results = bot.check_expired_key_weekly_windows()
 
         self.assertEqual([result["key_name"] for result in results], ["Key B"])
-        self.assertEqual([call.args[1]["chat_id"] for call in tg.call_args_list], ["101"])
+        self.assertEqual([call.args[1]["chat_id"] for call in tg.call_args_list], ["123"])
 
     def test_automatic_loop_checks_key_windows_without_reset_api_dependency(self):
         with mock.patch.object(bot, "check_expired_key_weekly_windows") as natural, \
@@ -2240,7 +2251,7 @@ class SuddenUpstreamResetTests(unittest.TestCase):
             "keys": ["Key A", "Key B", "Key C"],
         }
         results = [
-            {"key_name": "Key A", "status": "success", "detail": "完成"},
+            {"key_name": "Key A", "status": "success", "detail": "完成", "backup": {"snapshot": {}}},
             {"key_name": "Key B", "status": "failed", "detail": "重置失败"},
         ]
         with tempfile.TemporaryDirectory() as directory:
@@ -2277,11 +2288,9 @@ class SuddenUpstreamResetTests(unittest.TestCase):
             )
             self.assertNotIn("approval", state)
             messages = [call.args[1] for call in tg.call_args_list]
-            self.assertEqual([message["chat_id"] for message in messages], ["123", "100", "102"])
-            self.assertTrue(messages[0]["text"].startswith("通知："))
-            self.assertTrue(all(
-                message["text"].startswith("公告：") for message in messages[1:]
-            ))
+            self.assertEqual([message["chat_id"] for message in messages], ["123", "123"])
+            self.assertIn("通知：突然重置前使用情况", messages[0]["text"])
+            self.assertNotIn("🔑 Key B", messages[0]["text"])
 
     def test_sudden_resets_for_multiple_accounts_are_queued_without_losing_alignment(self):
         previous_by_account = {
@@ -2365,7 +2374,6 @@ class SuddenUpstreamResetTests(unittest.TestCase):
             )
             reset.assert_not_called()
 
-    @mock.patch.object(bot, "notify_successful_bound_users")
     @mock.patch.object(bot, "decide_sudden_reset_approval", return_value={
         "status": "approved",
         "approval": {"align_at": "2026-09-08T20:18:30Z"},
@@ -2374,7 +2382,7 @@ class SuddenUpstreamResetTests(unittest.TestCase):
     })
     @mock.patch.object(bot, "tg")
     def test_admin_approval_button_executes_and_replaces_prompt(
-        self, tg, decide, announce,
+        self, tg, decide,
     ):
         callback = {
             "id": "callback-auto-approve",
@@ -2385,7 +2393,7 @@ class SuddenUpstreamResetTests(unittest.TestCase):
         with mock.patch.object(bot, "load_config", return_value=self.config()):
             bot.handle_callback_query(callback)
         decide.assert_called_once_with("a1b2c3d4", True)
-        announce.assert_called_once()
+        self.assertFalse(any(call.args[0] == "sendMessage" for call in tg.call_args_list))
         edits = [
             call.args[1]["text"] for call in tg.call_args_list
             if call.args[0] == "editMessageText"

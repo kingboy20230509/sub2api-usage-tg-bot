@@ -29,13 +29,17 @@ CREATE TABLE IF NOT EXISTS sub2api_tg_bot_api.rate_limit_backups (
   api_key_id bigint NOT NULL,
   key_name text NOT NULL,
   account_id bigint,
-  reset_source text NOT NULL CHECK (reset_source IN ('manual', 'auto')),
+  reset_source text NOT NULL,
   batch_id text,
   snapshot jsonb NOT NULL,
   created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 ALTER TABLE sub2api_tg_bot_api.rate_limit_backups
   ADD COLUMN IF NOT EXISTS batch_id text;
+ALTER TABLE sub2api_tg_bot_api.rate_limit_backups
+  DROP CONSTRAINT IF EXISTS rate_limit_backups_reset_source_check,
+  ADD CONSTRAINT rate_limit_backups_reset_source_check
+    CHECK (reset_source IN ('manual', 'auto', 'natural'));
 CREATE INDEX IF NOT EXISTS rate_limit_backups_batch_id_idx
   ON sub2api_tg_bot_api.rate_limit_backups(batch_id)
   WHERE batch_id IS NOT NULL;
@@ -448,10 +452,10 @@ DECLARE
   v_backup_id bigint;
   v_snapshot jsonb;
 BEGIN
-  IF p_reset_source NOT IN ('manual', 'auto') THEN
+  IF p_reset_source NOT IN ('manual', 'auto', 'natural') THEN
     RETURN json_build_object('error', 'invalid_source');
   END IF;
-  IF p_batch_id !~ '^[0-9a-f]{8,32}$' THEN
+  IF p_batch_id IS NULL OR p_batch_id !~ '^[0-9a-f]{8,32}$' THEN
     RETURN json_build_object('error', 'invalid_batch_id');
   END IF;
   SELECT count(*)::integer INTO v_match_count
@@ -485,7 +489,7 @@ BEGIN
     'usage_5h', v_key.usage_5h,
     'usage_1d', v_key.usage_1d,
     'usage_7d', v_key.usage_7d,
-    'last_used_at', v_key.last_used_at,
+    'last_used_at', (SELECT max(created_at) FROM public.usage_logs WHERE api_key_id = v_key.id),
     'rate_limit_7d', v_key.rate_limit_7d,
     'window_5h_start', v_key.window_5h_start,
     'window_1d_start', v_key.window_1d_start,
@@ -553,8 +557,11 @@ BEGIN
 END;
 $function$;
 
+DROP FUNCTION IF EXISTS sub2api_tg_bot_api.reset_expired_weekly_window(text);
 CREATE OR REPLACE FUNCTION sub2api_tg_bot_api.reset_expired_weekly_window(
-  p_key_name text
+  p_key_name text,
+  p_account_id bigint,
+  p_batch_id text
 )
 RETURNS json
 LANGUAGE plpgsql
@@ -566,6 +573,7 @@ DECLARE
   v_key public.api_keys%ROWTYPE;
   v_match_count integer;
   v_reset_at timestamptz;
+  v_backup json;
 BEGIN
   SELECT count(*)::integer INTO v_match_count
   FROM public.api_keys
@@ -593,6 +601,13 @@ BEGIN
     );
   END IF;
 
+  v_backup := sub2api_tg_bot_api.backup_rate_limits(
+    p_key_name, p_account_id, 'natural', p_batch_id
+  );
+  IF v_backup->>'backup_id' IS NULL OR (v_backup->>'key_id')::bigint IS DISTINCT FROM v_key.id THEN
+    RAISE EXCEPTION 'Natural reset backup failed';
+  END IF;
+
   UPDATE public.api_keys
   SET usage_7d = 0,
       window_7d_start = v_reset_at,
@@ -604,6 +619,7 @@ BEGIN
     'key_id', v_key.id,
     'key_name', v_key.name,
     'reset', true,
+    'backup', v_backup,
     'reset_at', v_reset_at,
     'window_7d_start', v_key.window_7d_start,
     'window_7d_end', v_key.window_7d_start + interval '7 days'
@@ -780,7 +796,7 @@ REVOKE ALL ON FUNCTION sub2api_tg_bot_api.active_accounts() FROM PUBLIC;
 REVOKE ALL ON FUNCTION sub2api_tg_bot_api.account_weekly_reset(bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION sub2api_tg_bot_api.backup_rate_limits(text, bigint, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION sub2api_tg_bot_api.set_rate_limit_window_starts(bigint, timestamptz) FROM PUBLIC;
-REVOKE ALL ON FUNCTION sub2api_tg_bot_api.reset_expired_weekly_window(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION sub2api_tg_bot_api.reset_expired_weekly_window(text, bigint, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION sub2api_tg_bot_api.rate_limit_backups(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION sub2api_tg_bot_api.rate_limit_backup_batches(jsonb) FROM PUBLIC;
 REVOKE ALL ON FUNCTION sub2api_tg_bot_api.restore_rate_limit_backup(bigint, text) FROM PUBLIC;
@@ -796,7 +812,7 @@ GRANT EXECUTE ON FUNCTION sub2api_tg_bot_api.active_accounts() TO sub2api_tg_bot
 GRANT EXECUTE ON FUNCTION sub2api_tg_bot_api.account_weekly_reset(bigint) TO sub2api_tg_bot;
 GRANT EXECUTE ON FUNCTION sub2api_tg_bot_api.backup_rate_limits(text, bigint, text, text) TO sub2api_tg_bot;
 GRANT EXECUTE ON FUNCTION sub2api_tg_bot_api.set_rate_limit_window_starts(bigint, timestamptz) TO sub2api_tg_bot;
-GRANT EXECUTE ON FUNCTION sub2api_tg_bot_api.reset_expired_weekly_window(text) TO sub2api_tg_bot;
+GRANT EXECUTE ON FUNCTION sub2api_tg_bot_api.reset_expired_weekly_window(text, bigint, text) TO sub2api_tg_bot;
 GRANT EXECUTE ON FUNCTION sub2api_tg_bot_api.rate_limit_backups(text) TO sub2api_tg_bot;
 GRANT EXECUTE ON FUNCTION sub2api_tg_bot_api.rate_limit_backup_batches(jsonb) TO sub2api_tg_bot;
 GRANT EXECUTE ON FUNCTION sub2api_tg_bot_api.restore_rate_limit_backup(bigint, text) TO sub2api_tg_bot;

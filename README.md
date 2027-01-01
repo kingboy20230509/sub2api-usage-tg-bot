@@ -26,8 +26,8 @@ Telegram Bot Token 只用于连接 Telegram。Bot 不保存或使用 Sub2API API
 - 显示 Key 到期时间、总额度、5 小时/日/周限额、Key 自身的 5 小时与每周重置时间、今日及 7 天用量和模型统计；上游账号重置时间只在管理员 Key 总览中明确标注，7 天用量按 Asia/Shanghai 时区的 7 个自然日统计。
 - 周额度剩余不超过 20% 时主动提醒，每个周窗口只提醒一次。
 - 上游账号在原计划时间附近自然进入新周期时，Bot 不重置 Key 且不通知；新周期开始时间比原计划时间提前至少 1 小时，且原计划时间尚未到，才进入该账号绑定 Key 的随号重置审批。多个账号同时触发时会逐个排队处理。
-- 手动重置前会完整备份三个用量及三个窗口开始时间，每个 Key 保留最近 3 份；管理员可在 `/check` 菜单中选择单 Key 备份回滚，也可选择一个批次，仅回滚该批次实际备份且当前仍绑定的 Key。
-- 重置成功后会向管理员发送重置前快照，格式与 Key 总览一致，包含最后使用时间、每周已用/限额/剩余及进度条；手动重置成功的 Key 还会向所有绑定用户发送公告。
+- 手动、突然及 Key 自然重置前都会完整备份三个用量及三个窗口开始时间，每个 Key 保留最近 3 份；管理员可在 `/check` 菜单中选择单 Key 备份回滚，也可选择一个批次，仅回滚该批次实际备份且当前仍绑定的 Key。
+- 重置成功后会向管理员发送重置前快照，格式与 Key 总览一致，包含最后使用时间、每周已用/限额/剩余及进度条；包含成功 Key 的批次汇总。三种重置均不通知普通用户。Key 自然到期时只重置每周窗口，同次扫描共用一个批次；回滚会恢复已到期的窗口，下次检查可能再次重置。升级时须同步执行数据库脚本。
 - 仅允许绑定用户在与 Bot 的私聊中查询；群聊不返回用量。
 - 限制并发、待处理消息数和每用户查询频率。
 - 使用专用 PostgreSQL 登录且无表级权限，只能执行固定函数；账号查询不返回凭据，受控写函数仅用于保存和恢复速率限制快照。
@@ -205,7 +205,7 @@ sub2api tg bot long polling started
 
 Bot 每 60 秒分别读取各个已绑定上游账号保存的 7 日重置快照。第一次读取只建立基线；新时间在原计划时间到达后出现属于自然重置，Bot 只更新该账号监测状态，不重置任何 Key，也不发送消息。如果快照显示 7 日用量仍为 0、剩余时间接近完整窗口，并且绝对重置时间与快照更新时间一起向后移动，Bot 会将其视为尚未固定的滚动窗口，保持静默直到后续新快照显示绝对重置时间稳定或窗口已经开始消耗。只有原计划时间尚未到、且排除上述滚动窗口后，新时间仍向后推进至少 1 小时，才判定为 OpenAI 突然重置，并向唯一管理员发送以“通知：”开头的询问。管理员可以选择“对齐并重置此账号 Key”或“本次不重置”；3 分钟未操作会自动执行。确认、拒绝或超时后，该账号会等待新窗口固定，期间不会对同一次上游事件重复询问。多个账号先后或同时触发时，事件会保存在状态文件中并逐个询问，不会用一个账号的时间处理另一个账号的 Key。
 
-批准或超时后，Bot 只为触发账号当前绑定的唯一 Key 创建备份，再清零 5 小时、每日和 7 日用量，并把这些 Key 的三个窗口统一对齐到“该账号新的上游 7 日重置时间减 7 天”。只有确认成功的 Key 对应用户会收到以“公告：”开头的“OpenAI重置，随号重置”；失败或需复查的 Key 用户不收到公告，其他账号的用户也不会收到本次公告。拒绝后不重置、不公告，同一事件不会重复询问。
+批准或超时后，Bot 只为触发账号当前绑定的唯一 Key 创建备份，再清零 5 小时、每日和 7 日用量，并把这些 Key 的三个窗口统一对齐到“该账号新的上游 7 日重置时间减 7 天”。仅管理员收到成功 Key 的重置前用量报告。拒绝后不重置、不公告，同一事件不会重复询问。
 
 Key 总览使用现有 `bindings` 查询 Key，并通过只读数据库函数列出所有生效上游账号，不依赖 Sub2API Admin API Key。突然重置监控仍只依赖已绑定的 `account_id`、Sub2API Admin API Key，以及持久化的 `AUTO_RESET_STATE_PATH`。本功能升级不需要修改 secret 或 `config.json`，但必须以数据库所有者重新执行 `deploy/create_readonly_role.sql`，安装账号列表及其他固定函数的最小执行权限。
 
@@ -294,7 +294,7 @@ The expected startup message is `sub2api tg bot long polling started`. Only one 
 
 Bot admins can reset the selected key's 5-hour, daily, and 7-day rate-limit counters after a second confirmation. Every reset first stores all six rate-limit values, keeping the latest three backups per key. Admins can restore one key or choose a backup batch to restore only its currently bound keys. Regular Telegram users cannot invoke reset or rollback callbacks.
 
-The bot treats a new upstream cycle starting within one hour of the previous scheduled reset as natural; it only updates the saved baseline and remains silent. If the new cycle starts at least one hour early before the previous reset was due, the bot asks the configured admin whether the keys bound to that account should be backed up, reset, and aligned. Approval runs immediately, rejection skips the event, and no response runs it after three minutes. Only users whose keys are confirmed successful receive the public announcement. The bot polls Sub2API's saved snapshot rather than contacting the upstream provider directly.
+The bot treats a new upstream cycle starting within one hour of the previous scheduled reset as natural; it only updates the saved baseline and remains silent. If the new cycle starts at least one hour early before the previous reset was due, the bot asks the configured admin whether the keys bound to that account should be backed up, reset, and aligned. Approval runs immediately, rejection skips the event, and no response runs it after three minutes. Only admins receive pre-reset weekly usage reports for manual, sudden and natural Key resets. Expired Key windows are backed up atomically before weekly renewal; restoring expired windows may trigger another renewal on the next scan. The bot polls Sub2API's saved snapshot rather than contacting the upstream provider directly.
 
 ## License
 

@@ -479,13 +479,17 @@ def rollback_mode_keyboard():
     ]}, ensure_ascii=False)
 
 
+RESET_LABELS = {"manual": "手动", "auto": "突然", "natural": "自然"}
+NATURAL_ROLLBACK_WARNING = "⚠️ 原每周窗口已到期，恢复后下次检查可能再次自然重置。"
+
+
 def rollback_batch_keyboard(batches):
     rows = []
     for batch in batches:
         batch_id = batch.get("batch_id")
         if not isinstance(batch_id, str) or not re.fullmatch(r"[0-9a-f]{8,32}", batch_id):
             continue
-        source = "自动" if batch.get("reset_source") == "auto" else "手动"
+        source = RESET_LABELS.get(batch.get("reset_source"), "手动")
         rows.append([{
             "text": (
                 f"{format_timestamp(batch.get('created_at'))}｜{source}｜"
@@ -513,7 +517,7 @@ def rollback_backup_keyboard(target_user_id, backups):
         backup_id = backup.get("backup_id")
         if isinstance(backup_id, bool) or not isinstance(backup_id, int) or backup_id <= 0:
             continue
-        source = "自动" if backup.get("reset_source") == "auto" else "手动"
+        source = RESET_LABELS.get(backup.get("reset_source"), "手动")
         created_at = format_timestamp(backup.get("created_at"))
         rows.append([{
             "text": f"#{backup_id}｜{created_at}｜{source}",
@@ -538,7 +542,7 @@ def rollback_confirmation_keyboard(target_user_id, backup_id):
 
 def format_rollback_backup(key_name, backup):
     snapshot = backup.get("snapshot") or {}
-    source = "自动重置" if backup.get("reset_source") == "auto" else "手动重置"
+    source = RESET_LABELS.get(backup.get("reset_source"), "手动") + "重置"
     return "\n".join([
         "⚠️ 确认完整回滚？",
         "",
@@ -553,6 +557,7 @@ def format_rollback_backup(key_name, backup):
         f"每周窗口：{format_timestamp(snapshot.get('window_7d_start'))}",
         "",
         "确认后将覆盖当前六个速率限制字段，并定向刷新该 Key 的缓存。",
+        *([NATURAL_ROLLBACK_WARNING] if backup.get("reset_source") == "natural" else []),
     ])
 
 
@@ -570,7 +575,7 @@ def find_backup_batch(bindings, batch_id):
 
 def format_all_rollback_confirmation(batch):
     backups = batch.get("backups") or []
-    source = "自动重置" if batch.get("reset_source") == "auto" else "手动重置"
+    source = RESET_LABELS.get(batch.get("reset_source"), "手动") + "重置"
     lines = [
         "⚠️ 确认回滚本批次的 Key？",
         "",
@@ -588,6 +593,8 @@ def format_all_rollback_confirmation(batch):
         "不会修改 quota_used，也不会删除历史用量记录。",
         "每个 Key 都会定向刷新 Redis 限速缓存。",
     ])
+    if batch.get("reset_source") == "natural":
+        lines.append(NATURAL_ROLLBACK_WARNING)
     return "\n".join(lines)
 
 
@@ -607,13 +614,44 @@ def format_reset_backup_snapshot(key_name, backup):
     return "\n".join(lines)
 
 
-def format_reset_backup_snapshots(results):
-    snapshots = [
-        format_reset_backup_snapshot(result["key_name"], result["backup"])
-        for result in results
-        if isinstance(result.get("backup"), dict)
-    ]
-    return "\n\n".join(snapshots)
+def notify_reset_report(admins, source, results):
+    backups = {
+        item["key_name"]: item["backup"]
+        for item in results
+        if item.get("status") == "success" and item.get("backup")
+    }
+    if not backups:
+        return
+    title = f"通知：{RESET_LABELS[source]}重置前使用情况"
+    blocks = []
+    total = used = remaining = Decimal(0)
+    unlimited = False
+    for name, backup in backups.items():
+        blocks.append(format_reset_backup_snapshot(name, backup))
+        snapshot = backup["snapshot"]
+        limit = dec(snapshot.get("rate_limit_7d"))
+        usage = dec(snapshot.get("usage_7d"))
+        unlimited |= limit <= 0
+        total += limit
+        used += usage
+        remaining += max(limit - usage, 0)
+    blocks.append("\n".join([
+        "📦 本次汇总",
+        f"• 重置数量：{len(backups)} 个 Key",
+        f"• 总额度：{'含不限额 Key' if unlimited else money(total)}",
+        f"• 已使用：{money(used)}",
+        f"• 剩余额度：{'不限' if unlimited else money(remaining)}",
+        f"• 使用率：{'不适用' if unlimited else money(100 * used / total) + '%'}",
+    ]))
+    pages = [title]
+    for block in blocks:
+        if len(pages[-1]) + len(block) + 2 > 3900:
+            pages.append(title + "（续）")
+        pages[-1] += "\n\n" + block
+    for admin in sorted(admins):
+        for page in pages:
+            if not notify_admins({admin}, page):
+                notify_admins({admin}, page)
 
 
 def tg(method, params=None, timeout=10):
@@ -1139,14 +1177,18 @@ def set_rate_limit_window_starts(key_id, reset_at):
     })
 
 
-def reset_expired_weekly_window(key_name):
+def reset_expired_weekly_window(key_name, account_id, batch_id):
     if not isinstance(key_name, str) or not KEY_NAME_RE.fullmatch(key_name):
         raise ValueError("Invalid key name")
     sql = (
         "SELECT sub2api_tg_bot_api.reset_expired_weekly_window("
-        ":'key_name')::text;"
+        ":'key_name', NULLIF(:'account_id', '')::bigint, :'batch_id')::text;"
     )
-    return run_psql_write_json(sql, {"key_name": key_name})
+    return run_psql_write_json(sql, {
+        "key_name": key_name,
+        "account_id": "" if account_id is None else str(account_id),
+        "batch_id": batch_id,
+    })
 
 
 def query_rate_limit_backup_batches(bindings):
@@ -1783,7 +1825,7 @@ def format_sudden_reset_approval(approval):
         "• 备份该账号绑定 Key 的当前用量",
         "• 清零 5 小时、每日和 7 日用量",
         "• 将这些 Key 的窗口对齐到该账号的新周期开始时间",
-        "• 只向重置成功的用户发送公告",
+        "• 仅向管理员发送重置前使用情况",
         "",
         "3 分钟内未操作将自动执行。",
     ])
@@ -1816,58 +1858,9 @@ def format_sudden_reset_result(approval, results, automatic=False):
         )
     lines.extend([
         "",
-        "所有成功用户均已收到公告，失败或需复查用户未收到。",
         "已创建的重置前备份均已保留，可在回滚菜单中恢复。",
     ])
     return "\n".join(lines)
-
-
-def notify_successful_bound_users(bindings, results, manual=False):
-    successful_keys = {
-        result.get("key_name") for result in results if result.get("status") == "success"
-    }
-    delivered = 0
-    for user_id, binding in sorted(bindings.items()):
-        if binding["key_name"] not in successful_keys:
-            continue
-        try:
-            tg("sendMessage", {
-                "chat_id": user_id,
-                "text": "\n".join([
-                    "公告：管理员已重置 Key 用量" if manual else "公告：OpenAI重置，随号重置",
-                    "",
-                    f"Key：{binding['key_name']}",
-                    "• 5 小时用量已重置",
-                    "• 每日用量已重置",
-                    "• 7 日用量已重置",
-                    "• 重置时间从本次重置开始计算" if manual else
-                    "• 重置时间已与 OpenAI 新周期对齐",
-                ]),
-            })
-            delivered += 1
-        except Exception as error:
-            log_failure(f"{'manual' if manual else 'sudden'} reset announcement user={masked_id(user_id)}", error)
-    return delivered
-
-
-def notify_natural_weekly_reset_users(bindings, key_name):
-    delivered = 0
-    for user_id, binding in sorted(bindings.items()):
-        if binding["key_name"] != key_name:
-            continue
-        try:
-            tg("sendMessage", {
-                "chat_id": user_id,
-                "text": "\n".join([
-                    "公告：额度已经自然重置",
-                    "",
-                    f"Key：{key_name}",
-                ]),
-            })
-            delivered += 1
-        except Exception as error:
-            log_failure(f"natural reset announcement user={masked_id(user_id)}", error)
-    return delivered
 
 
 def notify_sudden_reset_approval(admins, approval):
@@ -1929,7 +1922,7 @@ def mark_sudden_reset_handled(state, approval):
 
 def execute_sudden_reset_approval(state, approval, config):
     if approval.get("status") != "approved":
-        return [], {}
+        return []
     bindings = config_bindings(config)
     account_bindings, _changed = scope_sudden_reset_approval(approval, bindings)
     selected_user_ids = {
@@ -1952,7 +1945,8 @@ def execute_sudden_reset_approval(state, approval, config):
     mark_sudden_reset_handled(state, approval)
     state.pop("approval", None)
     save_auto_reset_state(state)
-    return results, account_bindings
+    notify_reset_report(config_admins(config), "auto", results)
+    return results
 
 
 def decide_sudden_reset_approval(token, approve):
@@ -1975,33 +1969,35 @@ def decide_sudden_reset_approval(token, approve):
             return {"status": "rejected", "approval": approval}
         approval["status"] = "approved"
         save_auto_reset_state(state)
-        results, bindings = execute_sudden_reset_approval(state, approval, config)
+        results = execute_sudden_reset_approval(state, approval, config)
         return {
             "status": "approved",
             "approval": approval,
             "results": results,
-            "bindings": bindings,
         }
 
 
 def check_expired_key_weekly_windows():
-    bindings = config_bindings(load_config())
+    config = load_config()
+    bindings = config_bindings(config)
+    batch_id = secrets.token_hex(8)
     results = []
     for _target_user_id, binding in reset_candidates(bindings):
         key_name = binding["key_name"]
         try:
             with _RESET_OPERATION_LOCK:
-                result = reset_expired_weekly_window(key_name) or {}
+                result = reset_expired_weekly_window(key_name, binding["account_id"], batch_id) or {}
             if result.get("error"):
                 raise RuntimeError(
                     f"Weekly window reset failed: {result.get('error')}"
                 )
             if result.get("reset") is not True:
                 continue
-            notify_natural_weekly_reset_users(bindings, key_name)
+            result["status"] = "success"
             results.append(result)
         except Exception as error:
             log_failure(f"natural weekly reset key={key_name}", error)
+    notify_reset_report(config_admins(config), "natural", results)
     return results
 
 
@@ -2040,21 +2036,19 @@ def check_account_weekly_resets(now=None):
             ):
                 approval["status"] = "approved"
                 save_auto_reset_state(state)
-                results, reset_bindings = execute_sudden_reset_approval(
+                results = execute_sudden_reset_approval(
                     state, approval, config
                 )
                 notify_admins(
                     admins,
                     format_sudden_reset_result(approval, results, automatic=True),
                 )
-                notify_successful_bound_users(reset_bindings, results)
                 approval = None
             elif approval.get("status") == "approved":
-                results, reset_bindings = execute_sudden_reset_approval(
+                results = execute_sudden_reset_approval(
                     state, approval, config
                 )
                 notify_admins(admins, format_sudden_reset_result(approval, results))
-                notify_successful_bound_users(reset_bindings, results)
                 approval = None
             elif approval.get("status") == "executing":
                 state.pop("approval", None)
@@ -2407,14 +2401,11 @@ def handle_callback_query(callback):
                 text = (
                     "通知：管理员已拒绝本次账号随号重置。\n\n"
                     f"上游账号 ID：{decision['approval'].get('trigger_account_id')}\n"
-                    "该账号绑定的 Key 保持原状，本次不发送公告。"
+                    "该账号绑定的 Key 保持原状。"
                 )
             else:
                 text = format_sudden_reset_result(
                     decision["approval"], decision["results"]
-                )
-                notify_successful_bound_users(
-                    decision["bindings"], decision["results"]
                 )
             tg("editMessageText", {
                 "chat_id": chat.get("id"),
@@ -2779,10 +2770,7 @@ def handle_callback_query(callback):
                     "text": f"⏳ 正在重置并复查 {selected_count} 个 Key，请稍候…",
                 })
                 results = reset_selected_keys(bindings, selected_user_ids)
-                reset_backup_text = format_reset_backup_snapshots(results)
-                if reset_backup_text:
-                    notify_admins(config_admins(cfg), reset_backup_text)
-                notify_successful_bound_users(bindings, results, manual=True)
+                notify_reset_report(config_admins(cfg), "manual", results)
                 tg("editMessageText", {
                     "chat_id": chat_id,
                     "message_id": message_id,
